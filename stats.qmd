@@ -1,0 +1,356 @@
+---
+title: "Statistical analysis"
+author: "Konstantin"
+format: 
+  html:
+    embed-resources: true
+    theme: flatly
+    toc: true
+    toc-location: left
+    toc-title: TOC
+    df-print: kable
+execute: 
+  echo: false
+  warning: false
+  freeze: auto
+---
+
+
+```{r}
+#| label: setup
+#| include: false
+
+# packages 
+library(tidyverse)
+library(corrr)  
+library(glmmTMB)
+library(ggeffects) 
+library(patchwork)
+library(broom.mixed)
+library(plotly)
+library(emmeans)
+library(scales)
+library(gt)
+```
+
+
+```{r}
+correct_col <-cols(
+  unit_id = col_character(),
+  frame = col_double(),
+  C = col_double(),
+  S = col_double(),
+  time = col_double(),
+  `Buffer Index` = col_double(),
+  Freezing = col_double(),
+  mouse_id = col_character(),
+  day = col_character(),
+  ctx = col_character(),
+  Calcium = col_double(),
+  Spiking = col_double(),
+  group = col_character(),
+  baseline_freezing = col_double()
+)
+df_raw <- read_csv(col_types = correct_col, "main_data.csv")%>%
+  mutate(Freezing_binary = ifelse(Freezing == 100, 1, 0))%>%
+  mutate(
+    genotype = ifelse(grepl("APP", group), "APP",
+               ifelse(grepl("WT", group), "WT", NA)),
+    treatment = ifelse(grepl("\\+", group), "positive",
+                ifelse(grepl("-", group), "negative", NA)))
+
+n_bins <- 16  # Change to 20 for finer resolution
+
+df_binned <- df_raw %>%
+  group_by(unit_id, mouse_id, ctx, day, treatment, genotype, baseline_freezing) %>%
+  mutate(
+    time_rank = rank(time, ties.method = "first"),
+    time_bin = ntile(time_rank, n_bins)
+  ) %>%
+  group_by(unit_id, mouse_id, ctx, day, treatment, genotype, baseline_freezing, time_bin) %>%
+  summarise(
+    Calcium_binned = mean(Calcium, na.rm = TRUE),
+    Freezing_binned = mean(Freezing_binary, na.rm = TRUE),  # gives percentage freezing
+    .groups = "drop"
+  )
+df_wide <- df_binned %>%
+  pivot_wider(
+    names_from = day,
+    values_from = Calcium_binned,
+    names_prefix = "day_"
+  ) %>%
+  drop_na(day_2, day_3)  # remove rows with missing data for days 2 and 3
+```
+
+```{r}
+# descriptive statistics
+summary_tbl <- df_raw %>%
+  group_by(group, day) %>%
+  summarise(
+    N = n_distinct(mouse_id),
+    Freezing_mean = mean(Freezing_binary, na.rm = TRUE),
+    Freezing_sd = sd(Freezing_binary, na.rm = TRUE),
+    Calcium_mean = mean(Calcium, na.rm = TRUE),
+    Calcium_sd = sd(Calcium, na.rm = TRUE),
+    Spiking_mean = mean(Spiking, na.rm = TRUE),
+    Spiking_sd = sd(Spiking, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+   mutate(
+    `Mean Freezing (%)` = sprintf("%.2f ± %.2f", Freezing_mean, Freezing_sd),
+    `Mean Calcium (AU)` = sprintf("%.2f ± %.2f", Calcium_mean, Calcium_sd),
+    `Mean Spiking (AU)` = sprintf("%.2f ± %.2f", Spiking_mean, Spiking_sd)
+  ) %>%
+  select(group, day, N,
+         `Mean Freezing (%)`, 
+         `Mean Calcium (AU)`, 
+         `Mean Spiking (AU)`)%>%
+  rename(
+  `Test Day` = day,
+  `Experimental Group` = group
+)
+
+summary_tbl
+
+summary_tbl %>%
+  gt() %>%
+  gtsave("summary_table.png")
+```
+
+
+```{r}
+# check for normality
+
+# Run Shapiro-Wilk tests
+shapiro_c <- df_raw %>%
+  sample_n(5000) %>%
+  summarise(
+    W = shapiro.test(Calcium)$statistic,
+    p_value = shapiro.test(Calcium)$p.value
+  )
+
+shapiro_f <- df_raw %>%
+  sample_n(5000) %>%
+  summarise(
+    W = shapiro.test(Freezing)$statistic,
+    p_value = shapiro.test(Freezing)$p.value
+  )
+shapiro_f
+
+# Print results
+cat(sprintf("Shapiro-Wilk test for Calcium: W = %.2f, p = %.3f\n", shapiro_c$W, shapiro_c$p_value))
+cat(sprintf("Shapiro-Wilk test for Freezing: W = %.2f, p = %.1f\n", shapiro_f$W, shapiro_f$p_value))
+
+```
+
+
+
+```{r}
+
+# correlation analysis
+df_corr <- df_wide %>%
+  group_by(unit_id, ctx) %>%
+  summarise(
+    spearman_rho = cor(day_2, day_3, method = "spearman", use = "complete.obs"),
+    n_bins_used = n(),  # optional: how many bins used for each correlation
+    .groups = "drop"
+  )
+
+
+```
+```{r}
+overall_corr <- cor.test(df_wide$day_2, df_wide$day_3, method = "spearman", exact = FALSE)
+
+cat("▶️ Overall correlation (all units, all contexts):\n")
+cat(sprintf("Spearman rho = %.3f\n", overall_corr$estimate))
+cat(sprintf("p-value      = %.3g\n", overall_corr$p.value))
+cat(sprintf("n            = %d\n\n", overall_corr$parameter + 2)) 
+
+# Correlation by context
+contexts <- unique(df_wide$ctx)
+
+for (c in contexts) {
+  sub <- df_wide[df_wide$ctx == c, ]
+  test <- cor.test(sub$day_2, sub$day_3, method = "spearman", exact = FALSE)
+  
+  cat(sprintf("▶️ Context %s:\n", c))
+  cat(sprintf("Spearman rho = %.2f\n", test$estimate))
+  cat(sprintf("p-value      = %.2g\n", test$p.value))
+  cat(sprintf("n            = %d\n\n", test$parameter + 2))
+}
+```
+
+
+```{r}
+
+ctx_A_data <- df_binned %>%
+  filter(ctx == "A", day %in% c(2, 3)) %>%
+  select(unit_id, day, time_bin, Calcium_binned) %>%
+  pivot_wider(names_from = day, values_from = Calcium_binned, names_prefix = "day_", values_fn = mean)
+
+
+# Prepare context B data
+ctx_B_data <- df_binned %>%
+  filter(ctx == "B", day %in% c(2, 3)) %>%
+  select(unit_id, day, time_bin, Calcium_binned) %>%
+  pivot_wider(names_from = day, values_from = Calcium_binned, names_prefix = "day_", values_fn = mean)
+
+
+
+```
+
+```{r}
+# Run Spearman correlation for context A
+corA_results <- ctx_A_data %>%
+  group_by(unit_id) %>%
+  summarise(correlation = cor(day_2, day_3, method = "spearman"), .groups = "drop")
+  #filter(!is.na(correlation)
+  
+
+# Run Spearman correlation for context B
+corB_results <- ctx_B_data %>%
+  group_by(unit_id) %>%
+  summarise(correlation = cor(day_2, day_3, method = "spearman"), .groups = "drop")
+  #filter(!is.na(correlation)
+  
+
+corA_results
+corB_results
+
+```
+
+```{r}
+mean(corB_results$correlation, na.rm = TRUE)
+mean(corA_results$correlation, na.rm = TRUE)
+```
+
+
+```{r}
+# Set limits for x and y axes
+x_limits <- c(-1, 1)
+y_limits <- c(0, 1.5)
+
+A_plot_cor <- ggplot(corA_results, aes(x = correlation)) +
+  geom_density(fill = "darkgrey", alpha = 0.4) +
+  labs(
+    title = "Context A",
+    x = "Spearman's ρ",
+    y = "Density"
+  ) +
+  scale_x_continuous(limits = x_limits) +
+  scale_y_continuous(limits = y_limits) +
+  theme_minimal()+ 
+  geom_vline(xintercept = mean(corA_results$correlation, na.rm = TRUE),
+             linetype = "dashed", color = "darkred")
+
+B_plot_cor <- ggplot(corB_results, aes(x = correlation)) +
+  geom_density(fill = "darkgrey", alpha = 0.4) +
+  labs(
+    title = "Context B",
+    x = "Spearman's ρ ",
+    y = "Density"
+  ) +
+  scale_x_continuous(limits = x_limits) +
+  scale_y_continuous(limits = y_limits) +
+  theme_minimal() + 
+  geom_vline(xintercept = mean(corB_results$correlation, na.rm = TRUE),
+             linetype = "dashed", color = "darkred")
+
+combined_cor_plot <- A_plot_cor + B_plot_cor + plot_layout(ncol = 2, guides = "collect")+
+  plot_annotation(
+    title = "Neural Cell Activity Correlations of Calcium Signals Between Test Day 2 and 3"
+  )
+
+# save the plot
+ggsave("plots/correlation_plot.png", combined_cor_plot, width = 10, height = 5, dpi = 300)
+
+```
+
+
+```{r}
+df_binned$Freezing_binned <- rescale(df_binned$Freezing_binned, to = c(0.001, 0.999))
+df_binned$day <- as.factor(df_binned$day)
+df_binned$treatment <- as.factor(df_binned$treatment)
+df_binned$genotype <- as.factor(df_binned$genotype)
+df_binned$mouse_id <- as.factor(df_binned$mouse_id)
+
+#GLMM to analyse freezing behavior
+glmm_freezing_beta <- glmmTMB(
+  Freezing_binned ~ day * treatment + genotype + baseline_freezing + (1 | mouse_id),
+  data = df_binned,
+  family = beta_family(link = "logit")
+)
+
+summary(glmm_freezing_beta)
+
+#Post-hoc analysis
+library(emmeans)
+
+emm <- emmeans(glmm_freezing_beta, ~ day * treatment)
+
+# Pairwise comparisons of treatment at each day
+contrast(emm, method = "pairwise", by = "day", adjust = "bonferroni")
+
+# Pairwise comparisons of day at each treatment
+contrast(emm, method = "pairwise", by = "treatment", adjust = "bonferroni")
+
+# Marginal means by treatment for each genotype
+em11 <- emmeans(glmm_freezing_beta, ~ treatment | genotype)
+
+contrast(em11, method = "pairwise", by = "genotype", adjust = "none")
+
+```
+
+```{r}
+# ---- Hypothesis 2: Calcium signaling ----
+# Calcium data is continuous and non-normal
+# Try log-transform if zero values are handled (add a small constant)
+
+glmm_calcium <- glmmTMB(
+  Calcium_binned ~ day * treatment + genotype + (1 | mouse_id/unit_id),
+  data = df_binned
+)
+
+summary(glmm_calcium)
+
+# Assuming your model is called `mod`
+emm1 <- emmeans(glmm_calcium, ~ day * treatment)
+
+# Pairwise comparisons of treatment at each day
+contrast(emm1, method = "pairwise", by = "day", adjust = "bonferroni")
+
+# Or compare days within each treatment group
+contrast(emm1, method = "pairwise", by = "treatment", adjust = "bonferroni")
+```
+```{r}
+glmm_calcium2 <- glmmTMB(
+  Calcium_binned ~ day * treatment + genotype + (1 | mouse_id/unit_id),
+  data = df_binned
+)
+
+summary(glmm_calcium2)
+emm_calcium2 <- emmeans(glmm_calcium2, ~ day | treatment)
+
+# Test day effect within each treatment group
+contrast(emm_calcium2, method = "pairwise", by = "treatment", adjust = "none")
+
+
+```
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+```
+

@@ -1,0 +1,558 @@
+---
+title: "active_neurons"
+author: "Konstantin"
+format: 
+  html:
+    embed-resources: true
+    theme: flatly
+    toc: true
+    toc-location: left
+    toc-title: TOC
+    df-print: kable
+execute: 
+  echo: false
+  warning: false
+  freeze: auto
+---
+
+```{r}
+#| label: setup
+#| include: false
+library(tidyverse)
+library(ggeffects)
+library(patchwork)
+library(broom.mixed)
+```
+
+```{r}
+# ---- File Preparation ----
+mouse_ids <- c(sprintf("m%02d", 1:14), "mA1", "mG1")
+habituation_files <- file.path("data", "habituation", paste0(mouse_ids, ".csv"))
+
+extract_mouse_id <- function(path) {
+  basename(path) %>% str_remove("\\.csv$")
+}
+
+corrected_cols <- cols(
+  unit_id = col_character(),
+  frame = col_double(),
+  C = col_double(),
+  S = col_double(),
+  time = col_double(),
+  `Buffer Index` = col_double(),
+  Freezing = col_double(),
+  .default = col_skip()
+)
+
+existing_files <- habituation_files[file.exists(habituation_files)]
+habituation_data <- existing_files %>%
+  set_names() %>%
+  map_dfr(~{
+    tryCatch({
+      df <- suppressWarnings(read_csv(.x, col_types = corrected_cols))
+      mouse_id <- extract_mouse_id(.x)
+      if (nrow(df) == 0) return(tibble())
+      df %>%
+        mutate(mouse_id = mouse_id) %>%
+        arrange(time, Freezing, unit_id)
+    }, error = function(e) {
+      message(paste("Error reading:", .x))
+      tibble()
+    })
+  })
+
+habituation <- habituation_data %>%
+  filter(time <= 420000) %>%
+  mutate(
+    time_bin = floor(time / 20000),
+    day = "1",
+    ctx = "Habituation"
+  )
+
+included_mice <- unique(habituation$mouse_id)
+missing_mice <- setdiff(mouse_ids, included_mice)
+cat("Included mice:", included_mice, "\n")
+if (length(missing_mice) > 0) {
+  cat("Missing mice from final output:", paste(missing_mice, collapse = ", "), "\n")
+}
+
+```
+
+```{r}
+# ---- Tracking Data Import ----
+ctxA_day2_files <- file.path("data", "tracking", "ctxA", "day2", paste0(mouse_ids, ".csv"))
+ctxA_day3_files <- file.path("data", "tracking", "ctxA", "day3", paste0(mouse_ids, ".csv"))
+ctxB_day2_files <- file.path("data", "tracking", "ctxB", "day2", paste0(mouse_ids, ".csv"))
+ctxB_day3_files <- file.path("data", "tracking", "ctxB", "day3", paste0(mouse_ids, ".csv"))
+
+read_and_process <- function(file_paths, ctx, day) {
+  existing_files <- file_paths[file.exists(file_paths)]
+  existing_files %>%
+    set_names() %>%
+    map_dfr(~{
+      tryCatch({
+        df <- suppressWarnings(read_csv(.x, col_types = corrected_cols))
+        mouse_id <- extract_mouse_id(.x)
+        df <- df %>% select(-matches("^Unnamed"))
+        df %>%
+          mutate(
+            mouse_id = mouse_id,
+            ctx = ctx,
+            day = as.character(day)
+          ) %>%
+          arrange(time, Freezing, unit_id) %>%
+          ungroup()
+      }, error = function(e) {
+        message(paste("Error reading file:", .x, ":", e$message))
+        tibble()
+      })
+    })
+}
+
+ctxA_day2_data <- read_and_process(ctxA_day2_files, ctx = "A", day = "2")
+ctxA_day3_data <- read_and_process(ctxA_day3_files, ctx = "A", day = "3")
+ctxB_day2_data <- read_and_process(ctxB_day2_files, ctx = "B", day = "2")
+ctxB_day3_data <- read_and_process(ctxB_day3_files, ctx = "B", day = "3")
+
+all_data <- bind_rows(
+  ctxA_day2_data, ctxA_day3_data,
+  ctxB_day2_data, ctxB_day3_data
+) %>%
+  mutate(day = as.character(day)) %>%
+  group_by(mouse_id, unit_id, time, day, ctx)
+
+```
+
+```{r}
+rescale_above_threshold <- function(x, threshold, max_val, max_output = 200) {
+  x_rescaled <- x
+  above <- !is.na(x) & x > threshold
+  
+  if (max_val > threshold) {
+    # Linear compression of values above the threshold
+    x_rescaled[above] <- max_output - ((max_val - x[above]) / (max_val - threshold)) * (max_output - threshold)
+  }
+  
+  return(x_rescaled)
+}
+
+# Calculate threshold (90th percentile) and maximum for C and S
+c_threshold <- quantile(all_data$C, 0.9, na.rm = TRUE)
+c_max <- max(all_data$C, na.rm = TRUE)
+
+s_threshold <- quantile(all_data$S, 0.9, na.rm = TRUE)
+s_max <- max(all_data$S, na.rm = TRUE)
+
+# Apply transformation to create new scaled columns
+all_data <- all_data %>%
+  mutate(
+    C_transformed = rescale_above_threshold(C, c_threshold, c_max, max_output = 100),
+    S_transformed = rescale_above_threshold(S, s_threshold, s_max, max_output = 300)
+  )
+habituation <- habituation%>%
+  mutate(
+    C_transformed = rescale_above_threshold(C, c_threshold, c_max, max_output = 100),
+    S_transformed = rescale_above_threshold(S, s_threshold, s_max, max_output = 300)
+  )
+  
+  
+```
+
+
+```{r}
+# ---- Prepare Data for Plotting ----
+plot_data <- all_data %>%
+  filter(day %in% c("2", "3")) %>%
+  mutate(
+    time = as.numeric(time),
+    time_sec = time / 1000
+  )#
+  #pivot_longer(cols = c(C_transformed, S_transformed), names_to = "signal", values_to = "value")
+
+freezing_data <- all_data %>%
+  filter(day %in% c("2", "3"), Freezing > 0) %>%
+  mutate(
+    time = as.numeric(time),
+    time_start = time / 1000,
+    time_end = time_start + 0.03
+  )
+
+```
+
+```{r}
+habituation <- habituation %>%
+  mutate(
+    
+```
+
+
+
+```{r}
+
+freezing_rects <- plot_data %>%
+  arrange(mouse_id, unit_id, ctx, day, time_sec) %>%
+  group_by(mouse_id, unit_id, ctx, day) %>%
+  mutate(
+    # Detect where freezing starts and stops
+    start_event = Freezing == 100 & lag(Freezing, default = 0) == 0,
+    group_id    = cumsum(start_event)
+  ) %>%
+  filter(Freezing == 100) %>%
+  group_by(mouse_id, unit_id, ctx, day, group_id) %>%
+  summarise(
+    start_time = min(time_sec),
+    end_time   = max(time_sec),
+    .groups = "drop"
+  ) %>%
+  select(mouse_id, unit_id, ctx, day, start_time, end_time)
+```
+
+
+
+
+```{r}
+#| eval: false
+#| include: false
+
+# Function to generate one panel per mouse/cell/context
+plot_by_mouse_unit_ctx <- function(mouse, unit, ctx) {
+  # Filter the data
+  df_signals <- plot_data %>%
+    filter(mouse_id == mouse, unit_id == unit, ctx == ctx)
+
+  df_rects <- freezing_rects %>%
+    filter(mouse_id == mouse, unit_id == unit, ctx == ctx)
+
+  # Subset by day
+  df_signals_day2 <- df_signals %>% filter(day == "2")
+  df_signals_day3 <- df_signals %>% filter(day == "3")
+
+  df_rects_day2 <- df_rects %>% filter(day == "2")
+  df_rects_day3 <- df_rects %>% filter(day == "3")
+
+  # Helper function for plotting
+  make_plot <- function(data, rects, day_label) {
+    if (nrow(data) == 0) return(NULL)
+
+    ggplot() +
+      geom_line(data = data,
+                aes(x = time_sec, y = C_transformed, color = "Calcium signal trace"),
+                size = 0.4, alpha = 0.9) +
+      geom_line(data = data,
+                aes(x = time_sec, y = S_transformed, color = "Inferred activity"),
+                size = 0.4, alpha = 0.9) +
+      geom_rect(data = rects,
+                aes(xmin = start_time, xmax = end_time, ymin = -Inf, ymax = Inf),
+                fill = "pink", alpha = 0.6, inherit.aes = FALSE) +
+      scale_y_continuous(
+        name = "Calcium signal (a.u.)",
+        limits = c(0, 110),
+        breaks = seq(0,100,25),
+        sec.axis = sec_axis(~ . * 3, name = "Inferred neural activity (a.u.)")
+      ) +
+      labs(
+        title = paste("Test day", day_label),
+        x = "Time (s)"
+      ) +
+      scale_color_manual(
+        name = NULL,
+        values = c("Calcium signal trace" = "darkblue",
+                   "Inferred activity" = "orange")
+      ) +
+      coord_cartesian(xlim = c(0, 190)) +
+      theme_minimal()
+}
+
+  # Make plots
+  plots <- list()
+
+  if (nrow(df_signals_day2) > 0) {
+    plots[[length(plots) + 1]] <- make_plot(df_signals_day2, df_rects_day2, 2)
+  }
+  if (nrow(df_signals_day3) > 0) {
+    plots[[length(plots) + 1]] <- make_plot(df_signals_day3, df_rects_day3, 3)
+  }
+
+  # Combine if available
+  if (length(plots) == 0) return(NULL)
+
+  combined_plot <- wrap_plots(plots, ncol = 2, guides = "collect") +
+  plot_annotation(
+    title = paste("Mouse:", mouse, "| Unit:", unit, "| Context:", ctx),
+    caption = "Freezing behaviour highlighted in pink shaded background"
+  )
+
+  return(combined_plot)
+}
+
+```
+
+
+```{r}
+# Get unique combinations for Context A, days 2 and 3
+combinations_A <- plot_data %>%
+  ungroup() %>%
+  filter(ctx == "A", day %in% c(2, 3)) %>%
+  distinct(mouse_id, unit_id, ctx)
+
+combinations_B <- plot_data %>%
+  ungroup() %>%
+  filter(ctx == "B", day %in% c(2, 3)) %>%
+  distinct(mouse_id, unit_id, ctx)
+
+```
+
+```{r}
+#| eval: false
+#| include: false
+
+# Write to PDF
+pdf("plots/calcium_plots_ctx_A.pdf", width = 10, height = 4)
+
+pwalk(combinations_A, function(mouse_id, unit_id, ctx) {
+  p <- plot_by_mouse_unit_ctx(mouse_id, unit_id, ctx)
+  if (!is.null(p)) print(p)
+})
+
+dev.off()
+```
+
+```{r}
+#| eval: false
+#| include: false
+# Write to PDF for Context B
+pdf("plots/calcium_plots_ctx_B.pdf", width = 10, height = 4)
+
+pwalk(combinations_B, function(mouse_id, unit_id, ctx) {
+  p <- plot_by_mouse_unit_ctx(mouse_id, unit_id, ctx)
+  if (!is.null(p)) print(p)
+})
+
+dev.off()
+```
+
+
+
+
+
+
+
+```{r}
+# ---- Grouping and Baseline ----
+all_days <- bind_rows(habituation, all_data) %>%
+  mutate(
+    ctx = factor(ctx, levels = c("Habituation", "A", "B")),
+    day = factor(day, levels = c("1", "2", "3"))
+  )
+
+group_lookup <- c(
+  "m01" = "APP+",
+  "m04" = "APP+", 
+  "m14" = "APP+", 
+  "mG1" = "APP+",
+  "m02" = "WT+", 
+  "m08" = "WT+", 
+  "m10" = "WT+", 
+  "mA1" = "WT+",
+  "m06" = "APP-", 
+  "m07" = "APP-", 
+  "m09" = "APP-",
+  "m03" = "WT-", 
+  "m05" = "WT-", 
+  "m11" = "WT-", 
+  "m12" = "WT-", 
+  "m13" = "WT-"
+)
+
+all_days$group <- group_lookup[all_days$mouse_id]
+
+baseline <- all_days %>%
+  filter(day == "1") %>%
+  group_by(mouse_id) %>%
+  summarise(baseline_freezing = mean(Freezing, na.rm = TRUE))
+
+
+```
+
+```{r}
+write.csv(all_days, "data/all_days.csv", row.names = FALSE)
+
+```
+
+
+```{r}
+all_days <- read_csv("data/all_days.csv")
+```
+
+
+```{r}
+# Step 1: Filter ctx A
+main_dataA <- all_days %>%
+  filter(ctx %in% c("A", "Habituation")) %>%
+  group_by(mouse_id) %>%
+  mutate(
+    time = as.numeric(time),
+    time_bin = floor(time / 15000),     # 15 seconds per bin
+    time_sec = time / 1000
+  ) %>%
+  ungroup()
+
+# Step 2: Summarise ctx A
+summary_bins <- main_dataA %>%
+  group_by(group, day, time_bin) %>%
+  summarise(
+    mean_C = mean(C_transformed, na.rm = TRUE),
+    sd_C = sd(C_transformed, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  mutate(time_sec = time_bin * 15)  # Add time in seconds for plotting
+
+# Step 3: Filter ctx B
+main_dataB <- all_days %>%
+  filter(ctx %in% c("B", "Habituation")) %>%
+  group_by(mouse_id) %>%
+  mutate(
+    time = as.numeric(time),
+    time_bin = floor(time / 15000),
+    time_sec = time / 1000
+  ) %>%
+  ungroup()
+
+# Step 4: Summarise ctx B
+summary_binsB <- main_dataB %>%
+  group_by(group, day, time_bin) %>%
+  summarise(
+    mean_C = mean(C_transformed, na.rm = TRUE),
+    sd_C = sd(C_transformed, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  mutate(time_sec = time_bin * 15)
+
+```
+
+
+
+```{r}
+# Step 1: Define shared color scale
+color_scale <- scale_color_manual(
+  values = c("1" = "firebrick", "2" = "green4", "3" = "blue"),
+  labels = c("1" = "Habituation", "2" = "Test Day 1", "3" = "Test Day 2"),
+  name = NULL  # no legend title
+)
+
+# Step 2: Create AC plot (Context A)
+AC <- ggplot(summary_bins, aes(x = time_bin * 15, y = mean_C, color = factor(day))) +
+  geom_line(size = 0.6) +
+  geom_point(size = 1, position = position_dodge(width = 5), alpha = 0.5) +
+  facet_wrap(~group, scales = "free_y") +
+  scale_x_continuous(breaks = seq(0, 200, 50), limits = c(0, 200)) +
+  scale_y_continuous(breaks = seq(0, 80, 20), limits = c(0, 80)) +
+  labs(
+    x = "Time (s)",
+    y = "Calcium signal (a.u.)",
+    title = "A"
+  ) +
+  color_scale +  # apply shared color scale here
+  theme_minimal()
+
+# Step 3: Create BC plot (Context B)
+BC <- ggplot(summary_binsB, aes(x = time_bin * 15, y = mean_C, color = factor(day))) +
+  geom_line(size = 0.6) +
+  geom_point(size = 1, position = position_dodge(width = 5), alpha = 0.5) +
+  facet_wrap(~group, scales = "free_y") +
+  scale_x_continuous(breaks = seq(0, 200, 50), limits = c(0, 200)) +
+  scale_y_continuous(breaks = seq(0, 80, 20), limits = c(0, 80)) +
+  labs(
+    x = "Time (s)",
+    y = "calcium signal (a.u.)",
+    title = "B"
+  ) +
+  color_scale +  # apply shared color scale here too
+  theme_minimal()
+
+# Step 4: Combine plots with shared legend
+combined_plot <- wrap_plots(list(AC, BC), ncol = 2) +
+  plot_annotation(title = "Calcium Signal Trace in Contexts A and B") +
+  plot_layout(guides = "collect") &
+  theme(
+    legend.position = "bottom",
+    text = element_text(size = 16)
+  )
+
+# Display
+combined_plot
+```
+
+```{r}
+
+# Step 2: Summarise ctx A
+freezingA <- main_dataA %>%
+  group_by(group, day, time_bin) %>%
+  summarise(
+    mean_f = mean(Freezing, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  mutate(time_sec = time_bin * 15)  # Add time in seconds for plotting
+
+
+# Step 4: Summarise ctx B
+freezingB <- main_dataB %>%
+  group_by(group, day, time_bin) %>%
+  summarise(
+    mean_f = mean(Freezing, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  mutate(time_sec = time_bin * 15)
+
+```
+
+
+```{r}
+# Step 2: Create AC plot (Context A)
+AF <- ggplot(freezingA, aes(x = time_bin * 15, y = mean_f, color = factor(day))) +
+  geom_line(size = 0.6) +
+  geom_point(size = 1, position = position_dodge(width = 5), alpha = 0.5) +
+  facet_wrap(~group, scales = "free_y") +
+  scale_x_continuous(breaks = seq(0, 200, 50), limits = c(-20, 200)) +
+  scale_y_continuous(breaks = seq(0, 60, 20), limits = c(0, 60)) +
+  labs(
+    x = "Time (s)",
+    y = "Freezing (%)",
+    title = "A"
+  ) +
+  color_scale +  # apply shared color scale here
+  theme_minimal()
+
+# Step 3: Create BC plot (Context B)
+BF <- ggplot(freezingB, aes(x = time_bin * 15, y = mean_f, color = factor(day))) +
+  geom_line(size = 0.6) +
+  geom_point(size = 1, position = position_dodge(width = 5), alpha = 0.5) +
+  facet_wrap(~group, scales = "free_y") +
+  scale_x_continuous(breaks = seq(0, 200, 50), limits = c(-25, 200)) +
+  scale_y_continuous(breaks = seq(0, 60, 20), limits = c(0, 60)) +
+  labs(
+    x = "Time (s)",
+    y = "Freezing freezing (%)",
+    title = "B"
+  ) +
+  color_scale +  # apply shared color scale here too
+  theme_minimal()
+
+# Step 4: Combine plots with shared legend
+combined_plot2 <- wrap_plots(list(AF, BF), ncol = 2) +
+  plot_annotation(title = "Freezing Behaviour in Contexts A and B") +
+  plot_layout(guides = "collect") &
+  theme(
+    legend.position = "bottom",
+    text = element_text(size = 16, family = "Arial")
+  )
+
+# Display
+combined_plot2
+```
+
+
+```{r}
+ggsave("plots/combined_plot.png", combined_plot, width = 12, height = 8, dpi = 300)
+ggsave("plots/combined_plot2.png", combined_plot2, width = 12, height = 8, dpi = 300)
+```
